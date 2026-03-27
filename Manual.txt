@@ -1,0 +1,11 @@
+Template Override Tracker - Manual MVP
+
+1. Ative o plugin no WordPress.
+2. Acesse Ferramentas > Template Override Tracker.
+3. Clique em "Executar verificacao".
+4. Revise os resultados exibidos em tela.
+
+Seguranca aplicada:
+- Verificacao de capability (manage_options).
+- Nonce em submissao de formulario.
+- Sanitizacao de entrada e escaping de saida.
