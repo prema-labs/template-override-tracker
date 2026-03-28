@@ -1,0 +1,28 @@
+Template Override Tracker - Marketing MVP
+Versao: 0.2.0
+Slug: template-override-tracker
+
+Proposta de valor
+Template Override Tracker simplifica a operacao do WordPress com foco em produtividade e seguranca para times tecnicos.
+
+Problema
+Times perdem tempo com tarefas manuais, diagnosticos confusos e risco operacional no painel administrativo.
+
+Solucao MVP
+Monitora templates WooCommerce sobrescritos no tema e sinaliza risco de incompatibilidade por versao.
+
+Publico-alvo
+- Desenvolvedores WordPress
+- Agencias e times de manutencao
+- Operacao tecnica e suporte
+
+Beneficios principais
+- Menos tempo para diagnosticar e agir
+- Fluxo objetivo com baixo treinamento
+- Mais previsibilidade em rotinas tecnicas
+
+Diferencial do MVP
+Entrega direta, tela unica e foco no caso de uso principal sem complexidade desnecessaria.
+
+CTA
+Instale, ative e valide em ambiente de homologacao para acelerar a operacao do time.
