@@ -1,0 +1,33 @@
+Template Override Tracker - manual MVP
+
+1) Para que serve
+O plugin mostra templates WooCommerce sobrescritos no tema e aponta risco de incompatibilidade por versao.
+
+2) O que faz
+- Executa varredura manual de overrides WooCommerce no tema ativo.
+- Mostra tabela com:
+  - arquivo override
+  - origem (WooCommerce)
+  - versao no override
+  - versao atual no plugin base
+  - status (OK, Atencao, Critico)
+- Permite filtrar por status e buscar por nome do arquivo.
+- Disponibiliza acoes rapidas:
+  - copiar caminho do arquivo
+  - abrir instrucao de correcao
+- Exibe log da ultima varredura com data/hora e totais por status.
+
+3) Como instalar
+- Copie a pasta do plugin para `wp-content/plugins/template-override-tracker`.
+- Ative o plugin no painel WordPress.
+
+4) Como utilizar
+- Acesse `WP-Admin > Ferramentas > Template Override Tracker`.
+- Clique em `Executar varredura`.
+- Use filtro e busca para localizar overrides criticos.
+- Use `Copiar caminho` para abrir o arquivo no projeto.
+- Use `Abrir instrucao de correcao` para ver os passos de ajuste e revalidar.
+
+5) Observacoes
+- O MVP depende da estrutura de templates do WooCommerce para comparacao de versoes.
+- Se WooCommerce nao estiver disponivel, a varredura retorna aviso de indisponibilidade.

@@ -6,10 +6,16 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 class Prema_TemplateOverrideTracker_Plugin {
 	private string $menu_slug = 'template-override-tracker';
-	private string $nonce_action = 'template-override-tracker_run';
+	private string $nonce_action = 'prema_template_override_tracker_scan';
+	private string $storage_option = 'prema_template_override_tracker_last_scan';
+
+	private Prema_TemplateOverrideTracker_Scanner $scanner;
 
 	public function __construct() {
+		$this->scanner = new Prema_TemplateOverrideTracker_Scanner();
+
 		add_action( 'admin_menu', array( $this, 'register_menu' ) );
+		add_action( 'admin_enqueue_scripts', array( $this, 'enqueue_assets' ) );
 	}
 
 	public function register_menu(): void {
@@ -22,12 +28,26 @@ class Prema_TemplateOverrideTracker_Plugin {
 		);
 	}
 
+	public function enqueue_assets( string $hook ): void {
+		if ( 'tools_page_' . $this->menu_slug !== $hook ) {
+			return;
+		}
+
+		wp_register_script( $this->menu_slug . '-admin', '', array(), '0.2.0', true );
+		wp_enqueue_script( $this->menu_slug . '-admin' );
+
+		wp_add_inline_script(
+			$this->menu_slug . '-admin',
+			"document.addEventListener('click',function(e){if(!e.target.classList.contains('prema-copy-path')){return;}var path=e.target.getAttribute('data-path')||'';if(!path){return;}if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(path);}e.target.textContent='" . esc_js( __( 'Copiado!', 'template-override-tracker' ) ) . "';setTimeout(function(){e.target.textContent='" . esc_js( __( 'Copiar caminho', 'template-override-tracker' ) ) . "';},1400);});"
+		);
+	}
+
 	public function render_page(): void {
 		if ( ! current_user_can( 'manage_options' ) ) {
 			wp_die( esc_html__( 'Permissao negada.', 'template-override-tracker' ) );
 		}
 
-		$result = null;
+		$notice = '';
 		$error  = '';
 
 		if ( 'POST' === $_SERVER['REQUEST_METHOD'] ) {
@@ -36,309 +56,206 @@ class Prema_TemplateOverrideTracker_Plugin {
 			if ( ! wp_verify_nonce( $nonce, $this->nonce_action ) ) {
 				$error = esc_html__( 'Falha na validacao de seguranca.', 'template-override-tracker' );
 			} else {
-				$result = $this->run_feature();
+				$scan_result = $this->scanner->scan();
+
+				if ( ! empty( $scan_result['success'] ) ) {
+					update_option( $this->storage_option, $scan_result, false );
+					$notice = isset( $scan_result['message'] ) ? (string) $scan_result['message'] : '';
+				} else {
+					$error = isset( $scan_result['message'] ) ? (string) $scan_result['message'] : esc_html__( 'Erro ao executar a varredura.', 'template-override-tracker' );
+				}
 			}
 		}
 
+		$stored_scan = get_option( $this->storage_option, array() );
+		if ( ! is_array( $stored_scan ) ) {
+			$stored_scan = array();
+		}
+
+		$items  = isset( $stored_scan['items'] ) && is_array( $stored_scan['items'] ) ? $stored_scan['items'] : array();
+		$counts = isset( $stored_scan['counts'] ) && is_array( $stored_scan['counts'] ) ? $stored_scan['counts'] : array(
+			'ok'       => 0,
+			'warning'  => 0,
+			'critical' => 0,
+		);
+
+		$status_filter = isset( $_GET['status_filter'] ) ? sanitize_key( wp_unslash( $_GET['status_filter'] ) ) : '';
+		$search        = isset( $_GET['s'] ) ? sanitize_text_field( wp_unslash( $_GET['s'] ) ) : '';
+		$instruction   = isset( $_GET['instruction'] ) ? sanitize_text_field( wp_unslash( $_GET['instruction'] ) ) : '';
+
+		$items = $this->filter_items( $items, $status_filter, $search );
+
 		echo '<div class="wrap">';
 		echo '<h1>' . esc_html__( 'Template Override Tracker', 'template-override-tracker' ) . '</h1>';
-		echo '<p>' . esc_html__( 'Lista arquivos de tema filho que sobrescrevem o tema pai.', 'template-override-tracker' ) . '</p>';
+		echo '<p>' . esc_html__( 'Identifique templates WooCommerce sobrescritos e risco de incompatibilidade por versao.', 'template-override-tracker' ) . '</p>';
 
 		if ( '' !== $error ) {
 			echo '<div class="notice notice-error"><p>' . esc_html( $error ) . '</p></div>';
 		}
 
-		echo '<form method="post">';
-		wp_nonce_field( $this->nonce_action, 'prema_nonce' );
-		submit_button( esc_html__( 'Executar verificacao', 'template-override-tracker' ) );
-		echo '</form>';
-
-		if ( is_array( $result ) ) {
-			echo '<h2>' . esc_html__( 'Resultado', 'template-override-tracker' ) . '</h2>';
-			echo '<ul style="list-style:disc;padding-left:20px;">';
-			foreach ( $result as $line ) {
-				echo '<li>' . esc_html( (string) $line ) . '</li>';
-			}
-			echo '</ul>';
+		if ( '' !== $notice ) {
+			echo '<div class="notice notice-success"><p>' . esc_html( $notice ) . '</p></div>';
 		}
+
+		$this->render_instruction_box( $instruction );
+		$this->render_scan_form();
+		$this->render_scan_log( $stored_scan, $counts );
+		$this->render_filters( $status_filter, $search );
+		$this->render_table( $items );
 
 		echo '</div>';
 	}
 
-	private function run_feature(): array {
-		global $wpdb;
-		$now = current_time( 'timestamp' );
+	/**
+	 * @param array<int,array<string,mixed>> $items Itens da varredura.
+	 *
+	 * @return array<int,array<string,mixed>>
+	 */
+	private function filter_items( array $items, string $status_filter, string $search ): array {
+		$valid_status = array( 'ok', 'warning', 'critical' );
 
-		switch ( $this->menu_slug ) {
-			case 'fatal-error-translator':
-				return array(
-					'Use este plugin para padronizar triagem de falhas.',
-					'Checklist: validar logs em wp-content/debug.log.',
-					'Checklist: confirmar versao de PHP e plugins criticos.',
-				);
-
-			case 'hook-explorer-visual':
-				$hooks = is_array( $GLOBALS['wp_filter'] ?? null ) ? array_keys( $GLOBALS['wp_filter'] ) : array();
-				return array(
-					'Hooks carregados: ' . count( $hooks ),
-					'Primeiros 10 hooks: ' . implode( ', ', array_slice( $hooks, 0, 10 ) ),
-				);
-
-			case 'wp-query-inspector-lite':
-				$num = isset( $wpdb->num_queries ) ? (int) $wpdb->num_queries : 0;
-				return array(
-					'Consultas executadas nesta requisicao: ' . $num,
-					'Constante SAVEQUERIES ativa: ' . ( defined( 'SAVEQUERIES' ) && SAVEQUERIES ? 'sim' : 'nao' ),
-				);
-
-			case 'nonce-capability-guard':
-				return array(
-					'Capability manage_options disponivel: ' . ( current_user_can( 'manage_options' ) ? 'sim' : 'nao' ),
-					'Nonce de execucao validado com sucesso.',
-				);
-
-			case 'rest-endpoint-tester':
-				if ( ! class_exists( 'WP_REST_Request' ) ) {
-					return array( 'REST API indisponivel nesta instalacao.' );
-				}
-				$request  = new WP_REST_Request( 'GET', '/wp/v2/types' );
-				$response = rest_do_request( $request );
-				return array( 'Status da chamada /wp/v2/types: ' . (int) $response->get_status() );
-
-			case 'option-bloat-finder':
-				$rows = $wpdb->get_results(
-					$wpdb->prepare(
-						"SELECT option_name, LENGTH(option_value) AS size FROM {$wpdb->options} WHERE autoload = %s ORDER BY size DESC LIMIT 5",
-						'yes'
-					),
-					ARRAY_A
-				);
-				if ( empty( $rows ) ) {
-					return array( 'Nenhuma opcao autoload encontrada.' );
-				}
-				$out = array();
-				foreach ( $rows as $row ) {
-					$out[] = $row['option_name'] . ' (' . (int) $row['size'] . ' bytes)';
-				}
-				return $out;
-
-			case 'cron-drift-monitor':
-				$cron = _get_cron_array();
-				if ( empty( $cron ) ) {
-					return array( 'Nenhum evento cron agendado.' );
-				}
-				$timestamps = array_keys( $cron );
-				sort( $timestamps );
-				$next  = (int) $timestamps[0];
-				$drift = max( 0, $now - $next );
-				return array(
-					'Proximo agendamento (UTC): ' . gmdate( 'Y-m-d H:i:s', $next ),
-					'Drift estimado: ' . $drift . ' segundos',
-				);
-
-			case 'migration-dry-run-assistant':
-				$site_name = (string) get_option( 'blogname', '' );
-				return array(
-					'Dry run ativo: nenhuma escrita em banco foi realizada.',
-					'Valor atual de blogname: ' . $site_name,
-					'Valor simulado: ' . $site_name . ' [MIGRATION-DRY-RUN]',
-				);
-
-			case 'plugin-conflict-detector':
-				if ( ! function_exists( 'get_plugins' ) ) {
-					require_once ABSPATH . 'wp-admin/includes/plugin.php';
-				}
-				$plugins = get_plugins();
-				$names   = array();
-				foreach ( $plugins as $file => $data ) {
-					$name = sanitize_text_field( (string) ( $data['Name'] ?? $file ) );
-					$names[ $name ] = ( $names[ $name ] ?? 0 ) + 1;
-				}
-				$duplicates = array_filter( $names, static fn( $count ) => $count > 1 );
-				return empty( $duplicates )
-					? array( 'Nenhum nome de plugin duplicado encontrado.' )
-					: array_map( static fn( $name, $count ) => $name . ' (' . $count . ')', array_keys( $duplicates ), $duplicates );
-
-			case 'role-permission-diff':
-				$roles = wp_roles()->roles;
-				$keys  = array_keys( $roles );
-				if ( count( $keys ) < 2 ) {
-					return array( 'E necessario ao menos 2 roles para comparar.' );
-				}
-				$a      = $roles[ $keys[0] ]['capabilities'] ?? array();
-				$b      = $roles[ $keys[1] ]['capabilities'] ?? array();
-				$only_a = array_diff_key( $a, $b );
-				$only_b = array_diff_key( $b, $a );
-				return array(
-					'Role A: ' . $keys[0] . ' | caps exclusivas: ' . count( $only_a ),
-					'Role B: ' . $keys[1] . ' | caps exclusivas: ' . count( $only_b ),
-				);
-
-			case 'template-override-tracker':
-				$child    = get_stylesheet_directory();
-				$parent   = get_template_directory();
-				$overrides = array();
-				if ( is_dir( $child ) && is_dir( $parent ) ) {
-					$iterator = new RecursiveIteratorIterator( new RecursiveDirectoryIterator( $child ) );
-					foreach ( $iterator as $file ) {
-						if ( ! $file->isFile() ) {
-							continue;
-						}
-						$relative = ltrim( str_replace( $child, '', $file->getPathname() ), '/\\' );
-						if ( file_exists( $parent . '/' . $relative ) ) {
-							$overrides[] = $relative;
-						}
+		if ( in_array( $status_filter, $valid_status, true ) ) {
+			$items = array_values(
+				array_filter(
+					$items,
+					static function ( array $item ) use ( $status_filter ): bool {
+						return isset( $item['status'] ) && $status_filter === (string) $item['status'];
 					}
-				}
-				return empty( $overrides ) ? array( 'Nenhum override detectado.' ) : array_slice( $overrides, 0, 20 );
+				)
+			);
+		}
 
-			case 'shortcode-mapper':
-				$posts = get_posts(
-					array(
-						'post_type'      => 'any',
-						'post_status'    => 'publish',
-						'posts_per_page' => 30,
-					)
-				);
-				$counts = array();
-				foreach ( $posts as $post ) {
-					if ( preg_match_all( '/\\[([a-zA-Z0-9_\-]+)/', (string) $post->post_content, $matches ) ) {
-						foreach ( $matches[1] as $code ) {
-							$counts[ $code ] = ( $counts[ $code ] ?? 0 ) + 1;
-						}
+		if ( '' !== $search ) {
+			$items = array_values(
+				array_filter(
+					$items,
+					static function ( array $item ) use ( $search ): bool {
+						$file = isset( $item['file'] ) ? (string) $item['file'] : '';
+						return false !== stripos( $file, $search );
 					}
-				}
-				arsort( $counts );
-				if ( empty( $counts ) ) {
-					return array( 'Nenhum shortcode encontrado em 30 posts analisados.' );
-				}
-				$top = array_slice( $counts, 0, 10, true );
-				$out = array();
-				foreach ( $top as $shortcode => $count ) {
-					$out[] = $shortcode . ': ' . $count;
-				}
-				return $out;
+				)
+			);
+		}
 
-			case 'block-dependency-checker':
-				$posts = get_posts(
-					array(
-						'post_type'      => 'any',
-						'post_status'    => 'publish',
-						'posts_per_page' => 20,
-					)
-				);
-				$blocks = array();
-				foreach ( $posts as $post ) {
-					$parsed = parse_blocks( (string) $post->post_content );
-					foreach ( $parsed as $block ) {
-						$name = sanitize_text_field( (string) ( $block['blockName'] ?? '' ) );
-						if ( '' !== $name ) {
-							$blocks[ $name ] = ( $blocks[ $name ] ?? 0 ) + 1;
-						}
-					}
-				}
-				arsort( $blocks );
-				if ( empty( $blocks ) ) {
-					return array( 'Nenhum bloco detectado.' );
-				}
-				$out = array();
-				foreach ( array_slice( $blocks, 0, 10, true ) as $name => $count ) {
-					$out[] = $name . ': ' . $count;
-				}
-				return $out;
+		return $items;
+	}
 
-			case 'safe-update-sandbox':
-				$upload    = wp_get_upload_dir();
-				$path      = trailingslashit( $upload['basedir'] ) . 'prema-safe-update-backups';
-				$can_write = wp_mkdir_p( $path ) && is_writable( $path );
-				return array(
-					'Diretorio de backup: ' . $path,
-					'Escrita disponivel: ' . ( $can_write ? 'sim' : 'nao' ),
-				);
+	private function render_scan_form(): void {
+		echo '<form method="post" style="margin:16px 0;">';
+		wp_nonce_field( $this->nonce_action, 'prema_nonce' );
+		submit_button( esc_html__( 'Executar varredura', 'template-override-tracker' ), 'primary', 'submit', false );
+		echo '</form>';
+	}
 
-			case 'db-table-health-check':
-				$tables = $wpdb->get_col( "SHOW TABLES LIKE '{$wpdb->prefix}%'" );
-				if ( empty( $tables ) ) {
-					return array( 'Nenhuma tabela encontrada.' );
-				}
-				$out = array();
-				foreach ( array_slice( $tables, 0, 8 ) as $table ) {
-					$count = (int) $wpdb->get_var( "SELECT COUNT(*) FROM `{$table}`" );
-					$out[] = $table . ': ' . $count . ' linhas';
-				}
-				return $out;
+	/**
+	 * @param array<string,mixed> $stored_scan
+	 * @param array<string,int>   $counts
+	 */
+	private function render_scan_log( array $stored_scan, array $counts ): void {
+		$scanned_at = isset( $stored_scan['scanned_at'] ) ? (string) $stored_scan['scanned_at'] : '';
 
-			case 'form-submission-replay':
-				$payload = array(
-					'site'      => home_url(),
-					'timestamp' => gmdate( 'c' ),
-				);
-				return array(
-					'Replay controlado pronto para uso administrativo.',
-					'Payload de exemplo: ' . wp_json_encode( $payload ),
-				);
+		echo '<div style="background:#fff;border:1px solid #dcdcde;padding:12px 14px;margin-bottom:16px;">';
+		echo '<strong>' . esc_html__( 'Ultima varredura', 'template-override-tracker' ) . ':</strong> ';
+		echo '' === $scanned_at ? esc_html__( 'Ainda nao executada.', 'template-override-tracker' ) : esc_html( $scanned_at );
+		echo '<br>';
+		echo '<span>' . esc_html__( 'OK:', 'template-override-tracker' ) . ' ' . esc_html( (string) ( $counts['ok'] ?? 0 ) ) . '</span> | ';
+		echo '<span>' . esc_html__( 'Atencao:', 'template-override-tracker' ) . ' ' . esc_html( (string) ( $counts['warning'] ?? 0 ) ) . '</span> | ';
+		echo '<span>' . esc_html__( 'Critico:', 'template-override-tracker' ) . ' ' . esc_html( (string) ( $counts['critical'] ?? 0 ) ) . '</span>';
+		echo '</div>';
+	}
 
-			case 'admin-notice-manager':
-				$option = get_option( 'prema_admin_notice_manager_message', '' );
-				if ( '' === $option ) {
-					update_option( 'prema_admin_notice_manager_message', 'Aviso MVP ativo.' );
-					$option = 'Aviso MVP ativo.';
-				}
-				return array( 'Mensagem atual: ' . $option );
+	private function render_filters( string $status_filter, string $search ): void {
+		echo '<form method="get" style="margin-bottom:16px;display:flex;gap:8px;align-items:center;">';
+		echo '<input type="hidden" name="page" value="' . esc_attr( $this->menu_slug ) . '">';
+		echo '<select name="status_filter">';
+		echo '<option value="">' . esc_html__( 'Todos os status', 'template-override-tracker' ) . '</option>';
+		echo '<option value="ok" ' . selected( $status_filter, 'ok', false ) . '>' . esc_html__( 'OK', 'template-override-tracker' ) . '</option>';
+		echo '<option value="warning" ' . selected( $status_filter, 'warning', false ) . '>' . esc_html__( 'Atencao', 'template-override-tracker' ) . '</option>';
+		echo '<option value="critical" ' . selected( $status_filter, 'critical', false ) . '>' . esc_html__( 'Critico', 'template-override-tracker' ) . '</option>';
+		echo '</select>';
+		echo '<input type="search" name="s" value="' . esc_attr( $search ) . '" placeholder="' . esc_attr__( 'Buscar por arquivo...', 'template-override-tracker' ) . '">';
+		submit_button( esc_html__( 'Filtrar', 'template-override-tracker' ), 'secondary', '', false );
+		echo '</form>';
+	}
 
-			case 'transients-debug-panel':
-				$rows = $wpdb->get_results(
-					$wpdb->prepare(
-						"SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s LIMIT 10",
-						'_transient_%'
-					),
-					ARRAY_A
-				);
-				if ( empty( $rows ) ) {
-					return array( 'Nenhum transient encontrado.' );
-				}
-				return array_map( static fn( $row ) => (string) $row['option_name'], $rows );
+	/**
+	 * @param array<int,array<string,mixed>> $items
+	 */
+	private function render_table( array $items ): void {
+		echo '<table class="widefat striped">';
+		echo '<thead><tr>';
+		echo '<th>' . esc_html__( 'Arquivo override', 'template-override-tracker' ) . '</th>';
+		echo '<th>' . esc_html__( 'Origem', 'template-override-tracker' ) . '</th>';
+		echo '<th>' . esc_html__( 'Versao no override', 'template-override-tracker' ) . '</th>';
+		echo '<th>' . esc_html__( 'Versao atual no plugin', 'template-override-tracker' ) . '</th>';
+		echo '<th>' . esc_html__( 'Status', 'template-override-tracker' ) . '</th>';
+		echo '<th>' . esc_html__( 'Acoes', 'template-override-tracker' ) . '</th>';
+		echo '</tr></thead><tbody>';
 
-			case 'media-usage-auditor':
-				$attachments = get_posts(
-					array(
-						'post_type'      => 'attachment',
-						'post_status'    => 'inherit',
-						'posts_per_page' => 20,
-						'fields'         => 'ids',
-					)
-				);
-				if ( empty( $attachments ) ) {
-					return array( 'Nenhuma midia para auditoria.' );
-				}
-				$unused = 0;
-				foreach ( $attachments as $attachment_id ) {
-					$url = wp_get_attachment_url( (int) $attachment_id );
-					if ( ! $url ) {
-						continue;
-					}
-					$found = $wpdb->get_var(
-						$wpdb->prepare(
-							"SELECT ID FROM {$wpdb->posts} WHERE post_content LIKE %s LIMIT 1",
-							'%' . $wpdb->esc_like( (string) $url ) . '%'
-						)
-					);
-					if ( null === $found ) {
-						++$unused;
-					}
-				}
-				return array( 'Anexos analisados: ' . count( $attachments ), 'Possivel sem uso: ' . $unused );
+		if ( empty( $items ) ) {
+			echo '<tr><td colspan="6">' . esc_html__( 'Nenhum item encontrado. Execute a varredura para preencher a tabela.', 'template-override-tracker' ) . '</td></tr>';
+			echo '</tbody></table>';
+			return;
+		}
 
-			case 'beginner-dev-checklist':
-				return array(
-					'1) WP_DEBUG e WP_DEBUG_LOG revisados.',
-					'2) Nonce e capability aplicados em formularios.',
-					'3) Sanitizacao e escaping conferidos.',
-					'4) Backup antes de deploy confirmado.',
-				);
+		foreach ( $items as $item ) {
+			$file             = isset( $item['file'] ) ? (string) $item['file'] : '';
+			$absolute_path    = isset( $item['absolute_path'] ) ? (string) $item['absolute_path'] : '';
+			$origin           = isset( $item['origin'] ) ? (string) $item['origin'] : 'n/a';
+			$theme_scope      = isset( $item['theme_scope'] ) ? (string) $item['theme_scope'] : '';
+			$override_version = isset( $item['override_version'] ) ? (string) $item['override_version'] : 'n/a';
+			$plugin_version   = isset( $item['plugin_version'] ) ? (string) $item['plugin_version'] : 'n/a';
+			$status           = isset( $item['status'] ) ? (string) $item['status'] : 'warning';
+			$status_label     = $this->map_status_label( $status );
 
+			$instruction_url = add_query_arg(
+				array(
+					'page'        => $this->menu_slug,
+					'instruction' => $file,
+				),
+				admin_url( 'tools.php' )
+			);
+
+			echo '<tr>';
+			echo '<td><code>' . esc_html( $file ) . '</code><br><small>' . esc_html( $theme_scope ) . '</small></td>';
+			echo '<td>' . esc_html( $origin ) . '</td>';
+			echo '<td>' . esc_html( $override_version ) . '</td>';
+			echo '<td>' . esc_html( $plugin_version ) . '</td>';
+			echo '<td><strong>' . esc_html( $status_label ) . '</strong></td>';
+			echo '<td>';
+			echo '<button type="button" class="button button-small prema-copy-path" data-path="' . esc_attr( $absolute_path ) . '">' . esc_html__( 'Copiar caminho', 'template-override-tracker' ) . '</button> ';
+			echo '<a class="button button-small" href="' . esc_url( $instruction_url ) . '">' . esc_html__( 'Abrir instrucao de correcao', 'template-override-tracker' ) . '</a>';
+			echo '</td>';
+			echo '</tr>';
+		}
+
+		echo '</tbody></table>';
+	}
+
+	private function render_instruction_box( string $instruction ): void {
+		if ( '' === $instruction ) {
+			return;
+		}
+
+		echo '<div class="notice notice-info" style="padding:10px 12px;margin:12px 0;">';
+		echo '<p><strong>' . esc_html__( 'Instrucao de correcao', 'template-override-tracker' ) . '</strong></p>';
+		echo '<p>' . esc_html__( 'Arquivo selecionado:', 'template-override-tracker' ) . ' <code>' . esc_html( $instruction ) . '</code></p>';
+		echo '<ol style="margin-left:18px;">';
+		echo '<li>' . esc_html__( 'Abra o arquivo no tema e compare com o template atual do WooCommerce.', 'template-override-tracker' ) . '</li>';
+		echo '<li>' . esc_html__( 'Atualize marcacoes/estruturas depreciadas e mantenha apenas customizacoes necessarias.', 'template-override-tracker' ) . '</li>';
+		echo '<li>' . esc_html__( 'Reexecute a varredura e confirme reducao de itens em atencao/critico.', 'template-override-tracker' ) . '</li>';
+		echo '</ol>';
+		echo '</div>';
+	}
+
+	private function map_status_label( string $status ): string {
+		switch ( $status ) {
+			case 'ok':
+				return __( 'OK', 'template-override-tracker' );
+			case 'critical':
+				return __( 'Critico', 'template-override-tracker' );
 			default:
-				return array( 'Funcionalidade nao definida.' );
+				return __( 'Atencao', 'template-override-tracker' );
 		}
 	}
 }
